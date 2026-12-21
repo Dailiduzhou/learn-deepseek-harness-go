@@ -1,8 +1,8 @@
 # learn-deepseek-harness-go
 
-基于 [learn-deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) 教学脉络的 **Go 语言完整重写版**。
+基于 `learn-deepseek-harness` 教学脉络的 **Go 语言完整重写版**。
 
-全仓库采用单包（`package harness`）与零第三方依赖的 Go 标准库实现，按章节分成 14 个线性演进的 Git 分支（`00-setup` → `13-composition`）。切到任意分支均可直接运行 `go test -race ./...`，用 `git diff <上一章>..<本章>` 即可聚焦查看该章新增的核心机制。
+全仓库采用单包（`package harness`）与零第三方依赖的 Go 标准库实现，按 4 个阶段、14 个章节组织为线性演进的 Git 分支（`00-setup` → `13-composition`，`main` 指向最终完整版 `13-composition`）。切到任意分支均可直接运行 `go test -race ./...`，用 `git diff <上一章>..<本章>` 即可聚焦查看该章新增的核心机制。
 
 ## 章节索引
 
@@ -21,13 +21,22 @@
 | `10-capability-seams` | [Capability seams](docs/10-capability-seams.md) | 一个能力在什么情况下才值得拆成 Definition、Provider 与 Consumer？ | `fs` / `shell` / `sandbox` / `llm` 能力边界分离 |
 | `11-jobs` | [Jobs](docs/11-jobs.md) | job id 公开后，谁拥有读取、等待与取消它的权限？ | 按拥有者围栏隔离的后台工作协议与先胜结算 |
 | `12-subagent` | [Subagent](docs/12-subagent.md) | 为什么 subagent 接口是“启动 child 返回 run”，而不是继承 `Agent`？ | 具名 provider 委派注册表与 `JobRun` 同构复用 |
+| `13-composition` | [Composition](docs/13-composition.md) | 为什么 patch 会替换完整 config，而不是深层合并？ | 空表上叠加补丁层 + 服务就绪驱动挂载与审计 |
 
-## 运行测试与演示
+## 按分支学习与验证
 
 ```bash
+# 查看任意相邻章节的增量改动
+git diff 05-tools..06-scheduler -- '*.go'
+
+# 切换到任意章节分支并运行完整竞态检测测试
+git checkout 06-scheduler
 go vet ./...
 go test -race -v ./...
 
-# 可选在线演示（复制 .env.example 为 .env 并填入任意 API Key，无 Key 自动跳过）
+# 切回完整版 main
+git checkout main
+
+# 可选在线演示（复制 .env.example 为 .env 并填入 DeepSeek / OpenAI / Anthropic 任一密钥，无密钥自动跳过）
 go run ./cmd/demo
 ```
