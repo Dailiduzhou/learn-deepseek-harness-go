@@ -42,6 +42,9 @@ type Agent struct {
 	status   AgentStatus
 	stepWake bool
 	aborted  atomic.Bool
+
+	// Keep unclaimed notices across Cancel, which clears ordinary input.
+	stepNotices, turnNotices []string
 }
 
 type AgentOption func(*Agent)
@@ -71,6 +74,11 @@ func (a *Agent) Cancel() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.inbox.Clear()
+	a.turnNotices = append(a.turnNotices, a.stepNotices...)
+	a.stepNotices = nil
+	for _, text := range a.turnNotices {
+		_ = a.inbox.Insert(InboxTargetNextTurn, map[string]any{"content": text})
+	}
 	a.stepWake = false
 	a.aborted.Store(true)
 }
@@ -102,6 +110,33 @@ func (a *Agent) Steer(ctx context.Context, text string) error {
 
 func (a *Agent) Inject(text string) error {
 	return a.SendTo(context.Background(), text, InboxTargetNextStep, false)
+}
+
+// Notify wakes an idle agent or delivers at the next step of a live turn.
+// An aborted turn has no next step, so leave a prompt for drain instead.
+func (a *Agent) Notify(ctx context.Context, text string) error {
+	a.mu.Lock()
+	target := InboxTargetNextTurn
+	if a.status == AgentStatusRunning && !a.aborted.Load() {
+		target = InboxTargetNextStep
+	}
+	if err := a.inbox.Insert(target, map[string]any{"content": text}); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	if target == InboxTargetNextStep {
+		a.stepNotices = append(a.stepNotices, text)
+	} else {
+		a.turnNotices = append(a.turnNotices, text)
+	}
+	if a.status == AgentStatusRunning {
+		a.mu.Unlock()
+		return nil
+	}
+	a.status = AgentStatusRunning
+	a.aborted.Store(false)
+	a.mu.Unlock()
+	return a.drain(ctx)
 }
 
 // SendTo queues input. Only the caller waking an idle agent runs the loop.
@@ -144,6 +179,12 @@ func (a *Agent) drain(ctx context.Context) (err error) {
 		// Steer can arrive during turn/end, after the last step recheck.
 		// Inject alone must stay parked. Decide and go idle under SendTo's lock.
 		a.mu.Lock()
+		// A notice can also arrive after the last step recheck. Cancel
+		// moves pending notices to next-turn, so this turn wasn't aborted.
+		if len(a.stepNotices) != 0 {
+			a.mu.Unlock()
+			continue
+		}
 		if !a.inbox.Has(InboxTargetNextTurn) && !a.stepWake {
 			a.status = AgentStatusIdle
 			a.mu.Unlock()
@@ -178,7 +219,13 @@ func (a *Agent) step(ctx context.Context, target InboxTarget) (string, error) {
 		return "", err
 	}
 	a.mu.Lock()
+	hadNextTurn := target == InboxTargetNextTurn && a.inbox.Has(InboxTargetNextTurn)
 	messages := a.inbox.Claim(target)
+	a.stepNotices = nil
+	// Only pop a tracked turn notice when it was actually the prompt claimed.
+	if hadNextTurn && len(a.turnNotices) != 0 && len(messages) != 0 && messages[len(messages)-1]["content"] == a.turnNotices[0] {
+		a.turnNotices = a.turnNotices[1:]
+	}
 	a.stepWake = false
 	a.mu.Unlock()
 	for _, msg := range messages {
