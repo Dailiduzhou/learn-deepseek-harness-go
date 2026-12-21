@@ -3,6 +3,7 @@ package harness
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 )
@@ -21,11 +22,45 @@ var surfaceRoles = map[string]Role{
 	EventToolResult:       RoleTool,
 }
 
+var ErrInvalidSurfaceOp = errors.New("invalid surface op")
+
+type SurfaceOpKind string
+
+const (
+	SurfaceOpAppend  SurfaceOpKind = "append"
+	SurfaceOpReplace SurfaceOpKind = "replace"
+)
+
+// SurfaceOp records how an event changes the model's view of the log.
+// Replace covers visible log sequence numbers in [Start, End).
+type SurfaceOp struct {
+	Op    SurfaceOpKind
+	Start int
+	End   int
+}
+
+func AppendSurfaceOp() *SurfaceOp {
+	return &SurfaceOp{Op: SurfaceOpAppend}
+}
+
+func ReplaceSurfaceOp(start, end int) *SurfaceOp {
+	return &SurfaceOp{Op: SurfaceOpReplace, Start: start, End: end}
+}
+
+func (op *SurfaceOp) clone() *SurfaceOp {
+	if op == nil {
+		return nil
+	}
+	cloned := *op
+	return &cloned
+}
+
 // SessionEvent is a snapshot of one committed row. Seq is its permanent log index.
 type SessionEvent struct {
-	Seq     int
-	Type    string
-	Payload map[string]any
+	Seq       int
+	Type      string
+	Payload   map[string]any
+	SurfaceOp *SurfaceOp // Nil for log-only events.
 }
 
 // Only objects and arrays can contain mutable data after JSON decoding.
@@ -50,6 +85,7 @@ func cloneJSONValue(value any) any {
 
 func (e SessionEvent) clone() SessionEvent {
 	e.Payload = cloneJSONValue(e.Payload).(map[string]any)
+	e.SurfaceOp = e.SurfaceOp.clone()
 	return e
 }
 
@@ -101,8 +137,14 @@ func (s *Session) Surface() []int {
 	return slices.Clone(s.surface)
 }
 
-// Append validates the entire payload before assigning a sequence number.
+// Append adds a log row and makes message events visible on the surface.
 func (s *Session) Append(eventType string, payload map[string]any) (SessionEvent, error) {
+	return s.AppendWithOp(eventType, payload, nil)
+}
+
+// AppendWithOp commits a log row and its surface change atomically.
+// A nil op selects the default behavior of Append.
+func (s *Session) AppendWithOp(eventType string, payload map[string]any, op *SurfaceOp) (SessionEvent, error) {
 	if payload == nil {
 		payload = map[string]any{}
 	}
@@ -115,12 +157,20 @@ func (s *Session) Append(eventType string, payload map[string]any) (SessionEvent
 		return SessionEvent{}, err
 	}
 
+	event.SurfaceOp = op.clone()
+	if _, ok := surfaceRoles[eventType]; ok && op == nil {
+		event.SurfaceOp = AppendSurfaceOp()
+	}
+
 	s.mu.Lock()
 	event.Seq = len(s.log)
-	s.log = append(s.log, event)
-	if _, ok := surfaceRoles[eventType]; ok {
-		s.surface = append(s.surface, event.Seq)
+	surface, err := s.surfaceAfter(eventType, event.Seq, event.SurfaceOp)
+	if err != nil {
+		s.mu.Unlock()
+		return SessionEvent{}, err
 	}
+	s.log = append(s.log, event)
+	s.surface = surface
 	result := event.clone()
 	notify := s.onEvent != nil && !s.notifying
 	if notify {
@@ -132,6 +182,41 @@ func (s *Session) Append(eventType string, payload map[string]any) (SessionEvent
 		s.notifyFrom(event.Seq)
 	}
 	return result, nil
+}
+
+// surfaceAfter computes the next surface without changing session state.
+// The caller holds s.mu.
+func (s *Session) surfaceAfter(eventType string, seq int, op *SurfaceOp) ([]int, error) {
+	if op == nil {
+		return s.surface, nil
+	}
+	if _, ok := surfaceRoles[eventType]; !ok {
+		return nil, fmt.Errorf("%w: %q derives no message; cannot join the surface", ErrInvalidSurfaceOp, eventType)
+	}
+	switch op.Op {
+	case SurfaceOpAppend:
+		return append(slices.Clone(s.surface), seq), nil
+	case SurfaceOpReplace:
+		// Earlier replacements can leave sequence numbers out of order.
+		first, last := -1, -1
+		for i, visible := range s.surface {
+			if visible < op.Start || visible >= op.End {
+				continue
+			}
+			if first == -1 {
+				first = i
+			} else if i != last+1 {
+				return nil, fmt.Errorf("%w: [%d, %d) covers non-contiguous surface entries", ErrInvalidSurfaceOp, op.Start, op.End)
+			}
+			last = i
+		}
+		if first == -1 {
+			return nil, fmt.Errorf("%w: [%d, %d) covers no surface entries", ErrInvalidSurfaceOp, op.Start, op.End)
+		}
+		return slices.Replace(slices.Clone(s.surface), first, last+1, seq), nil
+	default:
+		return nil, fmt.Errorf("%w: unknown op %q", ErrInvalidSurfaceOp, op.Op)
+	}
 }
 
 // The first writer delivers all pending rows in order. Concurrent or reentrant
