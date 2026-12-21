@@ -9,6 +9,7 @@
 | 分支 | 主题 | 核心问题 | 核心机制 |
 | :--- | :--- | :--- | :--- |
 | `00-setup` | [Setup](docs/00-setup.md) | 为什么核心只使用统一 `Message` 并通过可替换的 Model seam 调用模型？ | `Message`、`Model` (`iter.Seq2`)、`ScriptedModel` |
+| `01-kernel` | [Kernel](docs/01-kernel.md) | 为什么 plugin 的卸载与清理应由框架统一管理？ | `Fiber`、`Effect` 逆序撤销、泛型 `ServiceKey[T]` |
 
 ## 运行测试
 
