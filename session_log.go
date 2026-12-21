@@ -236,15 +236,44 @@ func (s *Session) notifyFrom(seq int) {
 	}
 }
 
-// DeriveMessages projects the current surface into a fresh model request history.
+// DeriveMessages returns the text projection used by text-only models.
 func (s *Session) DeriveMessages() []Message {
+	return textMessages(s.DeriveToolMessages())
+}
+
+func textMessages(history []ToolMessage) []Message {
+	messages := make([]Message, len(history))
+	for i, entry := range history {
+		messages[i] = entry.Message
+	}
+	return messages
+}
+
+// DeriveToolMessages restores the complete surface, including call/result links.
+func (s *Session) DeriveToolMessages() []ToolMessage {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	messages := make([]Message, len(s.surface))
+	messages := make([]ToolMessage, len(s.surface))
 	for i, seq := range s.surface {
 		event := s.log[seq]
 		content, _ := event.Payload["content"].(string)
-		messages[i] = Message{Role: surfaceRoles[event.Type], Content: content}
+		messages[i].Message = Message{Role: surfaceRoles[event.Type], Content: content}
+		switch event.Type {
+		case EventAssistantMessage:
+			calls, _ := event.Payload["tool_calls"].([]any)
+			for _, raw := range calls {
+				entry, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				id, _ := entry["id"].(string)
+				name, _ := entry["name"].(string)
+				args, _ := cloneJSONValue(entry["args"]).(map[string]any)
+				messages[i].ToolCalls = append(messages[i].ToolCalls, ToolCall{ID: id, Name: name, Args: args})
+			}
+		case EventToolResult:
+			messages[i].CallID, _ = event.Payload["call_id"].(string)
+		}
 	}
 	return messages
 }

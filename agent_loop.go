@@ -13,6 +13,7 @@ const (
 	EventStepStart     = "step/start"
 	EventStepEnd       = "step/end"
 	EventRequestHeader = "request/header"
+	EventToolCall      = "tool/call"
 )
 
 type AgentStatus string
@@ -31,14 +32,25 @@ var (
 // Agent drives one turn at a time. All conversation history lives in the session.
 type Agent struct {
 	session *Session
+	tools   *ToolScope
 
 	mu     sync.Mutex
 	model  Model
 	status AgentStatus
 }
 
-func NewAgent(session *Session, model Model) *Agent {
-	return &Agent{session: session, model: model, status: AgentStatusIdle}
+type AgentOption func(*Agent)
+
+func WithTools(scope *ToolScope) AgentOption {
+	return func(a *Agent) { a.tools = scope }
+}
+
+func NewAgent(session *Session, model Model, opts ...AgentOption) *Agent {
+	a := &Agent{session: session, model: model, status: AgentStatusIdle}
+	for _, opt := range opts {
+		opt(a)
+	}
+	return a
 }
 
 func (a *Agent) Session() *Session { return a.session }
@@ -95,8 +107,18 @@ func (a *Agent) step(ctx context.Context) (string, error) {
 	if _, err := a.session.Append(EventStepStart, nil); err != nil {
 		return "", err
 	}
-	messages := a.session.DeriveMessages()
-	if _, err := a.session.Append(EventRequestHeader, map[string]any{"messages": len(messages)}); err != nil {
+	history := a.session.DeriveToolMessages()
+	req := ModelRequest{Messages: textMessages(history), History: history}
+	header := map[string]any{"messages": len(req.Messages)}
+	if a.tools != nil {
+		req.Tools = a.tools.Schemas()
+		names := make([]string, len(req.Tools))
+		for i, schema := range req.Tools {
+			names[i] = schema.Name
+		}
+		header["tools"] = names
+	}
+	if _, err := a.session.Append(EventRequestHeader, header); err != nil {
 		return "", err
 	}
 
@@ -104,7 +126,8 @@ func (a *Agent) step(ctx context.Context) (string, error) {
 	model := a.model
 	a.mu.Unlock()
 	receivedMessage := false
-	for event, err := range model(ctx, ModelRequest{Messages: messages}) {
+	var calls []ToolCall
+	for event, err := range model(ctx, req) {
 		if err != nil {
 			return "", err
 		}
@@ -113,7 +136,13 @@ func (a *Agent) step(ctx context.Context) (string, error) {
 			_, err = a.session.Append(EventAssistantChunk, map[string]any{"text": event.Chunk})
 		case StreamEventMessage:
 			if event.Message != nil {
-				_, err = a.session.Append(EventAssistantMessage, map[string]any{"content": event.Message.Content})
+				payload := map[string]any{"content": event.Message.Content}
+				calls = nil
+				if event.ToolCalls != nil && len(*event.ToolCalls) > 0 {
+					calls = cloneToolCalls(*event.ToolCalls)
+					payload["tool_calls"] = calls
+				}
+				_, err = a.session.Append(EventAssistantMessage, payload)
 				receivedMessage = true
 			}
 		}
@@ -124,11 +153,27 @@ func (a *Agent) step(ctx context.Context) (string, error) {
 	if !receivedMessage {
 		return "", errors.New("stream ended without a final message")
 	}
-	const reason = "completed"
-	if _, err := a.session.Append(EventStepEnd, map[string]any{"reason": reason}); err != nil {
-		return "", err
+	if len(calls) == 0 {
+		_, err := a.session.Append(EventStepEnd, map[string]any{"reason": "completed"})
+		return "completed", err
 	}
-	return reason, nil
+	for _, call := range calls {
+		payload := map[string]any{"id": call.ID, "name": call.Name, "args": call.Args}
+		if _, err := a.session.Append(EventToolCall, payload); err != nil {
+			return "", err
+		}
+		var result ToolResult
+		if a.tools == nil {
+			result = unknownTool(call)
+		} else {
+			result = a.tools.Execute(ctx, call)
+		}
+		if _, err := a.session.Append(EventToolResult, result.Payload()); err != nil {
+			return "", err
+		}
+	}
+	_, err := a.session.Append(EventStepEnd, map[string]any{"reason": nil})
+	return "", err
 }
 
 // AgentRegistry holds the live agents for one plugin mount.
@@ -141,13 +186,13 @@ func NewAgentRegistry() *AgentRegistry {
 	return &AgentRegistry{agents: make(map[string]*Agent)}
 }
 
-func (r *AgentRegistry) Create(id string, session *Session, model Model) (*Agent, error) {
+func (r *AgentRegistry) Create(id string, session *Session, model Model, opts ...AgentOption) (*Agent, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.agents[id]; exists {
 		return nil, ErrAgentExists
 	}
-	agent := NewAgent(session, model)
+	agent := NewAgent(session, model, opts...)
 	r.agents[id] = agent
 	return agent, nil
 }

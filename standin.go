@@ -11,10 +11,17 @@ import (
 // ErrNoScriptedResponse indicates that the response queue is empty.
 var ErrNoScriptedResponse = errors.New("no scripted response remaining")
 
+// ScriptedResponse is one assistant reply, including any requested calls.
+type ScriptedResponse struct {
+	Text      string
+	ToolCalls []ToolCall
+}
+
 // ScriptedModel serves canned responses in order and is safe for concurrent use.
 type ScriptedModel struct {
 	mu        sync.Mutex
 	responses []string
+	calls     [][]ToolCall
 }
 
 // NewScriptedModel copies the supplied responses into a private queue.
@@ -22,16 +29,40 @@ func NewScriptedModel(responses ...string) *ScriptedModel {
 	return &ScriptedModel{responses: slices.Clone(responses)}
 }
 
-func (sm *ScriptedModel) pop() (string, bool) {
+func NewScriptedModelWithResponses(responses ...ScriptedResponse) *ScriptedModel {
+	sm := &ScriptedModel{responses: make([]string, len(responses)), calls: make([][]ToolCall, len(responses))}
+	for i, response := range responses {
+		sm.responses[i] = response.Text
+		sm.calls[i] = cloneToolCalls(response.ToolCalls)
+	}
+	return sm
+}
+
+func cloneToolCalls(calls []ToolCall) []ToolCall {
+	out := slices.Clone(calls)
+	for i, call := range out {
+		if call.Args != nil {
+			out[i].Args = cloneJSONValue(call.Args).(map[string]any)
+		}
+	}
+	return out
+}
+
+func (sm *ScriptedModel) pop() (ScriptedResponse, bool) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if len(sm.responses) == 0 {
-		return "", false
+		return ScriptedResponse{}, false
 	}
-	text := sm.responses[0]
+	response := ScriptedResponse{Text: sm.responses[0]}
 	sm.responses[0] = ""
 	sm.responses = sm.responses[1:]
-	return text, true
+	if len(sm.calls) != 0 {
+		response.ToolCalls = sm.calls[0]
+		sm.calls[0] = nil
+		sm.calls = sm.calls[1:]
+	}
+	return response, true
 }
 
 // Stream consumes one response when iteration starts, ignoring the request.
@@ -48,18 +79,22 @@ func (sm *ScriptedModel) Stream(ctx context.Context, _ ModelRequest) iter.Seq2[S
 			yield(StreamEvent{}, err)
 			return
 		}
-		text, ok := sm.pop()
+		response, ok := sm.pop()
 		if !ok {
 			emit(StreamEvent{}, ErrNoScriptedResponse)
 			return
 		}
-		for _, piece := range chunkText(text, 3) {
+		for _, piece := range chunkText(response.Text, 3) {
 			if !emit(StreamEvent{Kind: StreamEventChunk, Chunk: piece}, nil) {
 				return
 			}
 		}
-		final := Message{Role: RoleAssistant, Content: text}
-		emit(StreamEvent{Kind: StreamEventMessage, Message: &final}, nil)
+		final := Message{Role: RoleAssistant, Content: response.Text}
+		event := StreamEvent{Kind: StreamEventMessage, Message: &final}
+		if len(response.ToolCalls) > 0 {
+			event.ToolCalls = &response.ToolCalls
+		}
+		emit(event, nil)
 	}
 }
 
