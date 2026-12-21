@@ -12,10 +12,14 @@
 | `01-kernel` | [Kernel](docs/01-kernel.md) | 为什么 plugin 的卸载与清理应由框架统一管理？ | `Fiber`、`Effect` 逆序撤销、泛型 `ServiceKey[T]` |
 | `02-session-log` | [Session log](docs/02-session-log.md) | 为什么模型历史应从 log 推导，而不是另外保存一份消息列表？ | append-only log + `surface` + `DeriveMessages()` |
 | `03-compaction` | [Compaction](docs/03-compaction.md) | 在 log 只能追加的情况下，compaction 如何缩小模型可见的历史？ | `SurfaceOp` (`replace`) 与先校验后提交 |
+| `04-agent-loop` | [Agent loop](docs/04-agent-loop.md) | 为什么每个 step 都要重新组装请求并从 log 推导历史？ | turn/step 状态机，log 为唯一持久状态 |
 
-## 运行测试
+## 运行测试与演示
 
 ```bash
 go vet ./...
 go test -race -v ./...
+
+# 可选在线演示（复制 .env.example 为 .env 并填入任意 API Key，无 Key 自动跳过）
+go run ./cmd/demo
 ```
