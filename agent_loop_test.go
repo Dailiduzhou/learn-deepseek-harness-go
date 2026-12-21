@@ -41,9 +41,9 @@ func TestAgentLoopSingleTurn(t *testing.T) {
 	}
 	sendTurn(t, agent, "hi")
 	want := []SessionEvent{
-		{0, "user/message", map[string]any{"content": "hi"}, AppendSurfaceOp()},
-		{1, "turn/start", map[string]any{}, nil},
-		{2, "step/start", map[string]any{}, nil},
+		{0, "turn/start", map[string]any{}, nil},
+		{1, "step/start", map[string]any{}, nil},
+		{2, "user/message", map[string]any{"content": "hi"}, AppendSurfaceOp()},
 		{3, "request/header", map[string]any{"messages": float64(1)}, nil},
 		{4, "assistant/chunk", map[string]any{"text": "He"}, nil},
 		{5, "assistant/chunk", map[string]any{"text": "ll"}, nil},
@@ -121,7 +121,7 @@ func TestAgentLoopCrashMidStep(t *testing.T) {
 	}
 	log := s.Log()
 	if agent.Status() != AgentStatusIdle || len(log) != 5 ||
-		log[2].Type != EventStepStart || log[3].Type != EventRequestHeader ||
+		log[1].Type != EventStepStart || log[2].Type != EventUserMessage || log[3].Type != EventRequestHeader ||
 		log[4].Type != EventAssistantChunk || log[4].Payload["text"] != "Hal" {
 		t.Fatalf("status = %q, partial log = %+v", agent.Status(), log)
 	}
@@ -156,15 +156,16 @@ func TestAgentLoopMissingFinalMessage(t *testing.T) {
 	}
 }
 
-func TestAgentLoopBusyGuard(t *testing.T) {
+func TestAgentLoopQueuedSend(t *testing.T) {
 	s := NewSession("s1", nil)
 	agent := NewAgent(s, nil)
 	agent.SetModel(func(ctx context.Context, req ModelRequest) iter.Seq2[StreamEvent, error] {
 		if got := agent.Status(); got != AgentStatusRunning {
 			t.Fatalf("in-model status = %q", got)
 		}
+		agent.SetModel(NewScriptedModel("Again.").Stream)
 		mark := s.Len()
-		if err := agent.Send(ctx, "again"); !errors.Is(err, ErrAgentBusy) {
+		if err := agent.Send(ctx, "again"); err != nil {
 			t.Fatalf("nested Send error = %v", err)
 		}
 		if s.Len() != mark {
@@ -179,7 +180,7 @@ func TestAgentLoopBusyGuard(t *testing.T) {
 			users = append(users, e.Payload["content"].(string))
 		}
 	}
-	if !slices.Equal(users, []string{"hi"}) {
+	if !slices.Equal(users, []string{"hi", "again"}) {
 		t.Fatalf("user rows = %v", users)
 	}
 }
@@ -238,11 +239,11 @@ func TestAgentLoopConcurrentSendAndSetModel(t *testing.T) {
 	go func() { done <- agent.Send(t.Context(), "hi") }()
 	<-started
 	var wg sync.WaitGroup
-	next := NewScriptedModel("second").Stream
+	next := NewScriptedModel(slices.Repeat([]string{"second"}, 9)...).Stream
 	for range 8 {
 		wg.Go(func() {
 			agent.SetModel(next)
-			if err := agent.Send(t.Context(), "again"); !errors.Is(err, ErrAgentBusy) {
+			if err := agent.Send(t.Context(), "again"); err != nil {
 				t.Errorf("concurrent Send error = %v", err)
 			}
 		})
@@ -253,7 +254,11 @@ func TestAgentLoopConcurrentSendAndSetModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	sendTurn(t, agent, "next")
-	want := []Message{{RoleUser, "hi"}, {RoleAssistant, "first"}, {RoleUser, "next"}, {RoleAssistant, "second"}}
+	want := []Message{{RoleUser, "hi"}, {RoleAssistant, "first"}}
+	for range 8 {
+		want = append(want, Message{RoleUser, "again"}, Message{RoleAssistant, "second"})
+	}
+	want = append(want, Message{RoleUser, "next"}, Message{RoleAssistant, "second"})
 	if got := s.DeriveMessages(); !slices.Equal(got, want) {
 		t.Fatalf("messages = %v, want %v", got, want)
 	}

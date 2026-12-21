@@ -15,6 +15,7 @@
 | `04-agent-loop` | [Agent loop](docs/04-agent-loop.md) | 为什么每个 step 都要重新组装请求并从 log 推导历史？ | turn/step 状态机，log 为唯一持久状态 |
 | `05-tools` | [Tools](docs/05-tools.md) | 为什么被拒绝或运行失败的调用，仍然必须产生 `tool/result`？ | 分层作用域注册表 + `pre/ask/guard/execute/post` 管线 |
 | `06-scheduler` | [Scheduler](docs/06-scheduler.md) | 为什么并行安全调用重叠执行、互斥调用形成屏障、取消后未开始调用收到合成结果？ | 四阶段并行工具调度器与 turn 级取消 |
+| `07-inbox` | [Inbox](docs/07-inbox.md) | 为什么 inbox 需要 `next-turn` 与 `next-step` 两种目标，并只在 step 边界认领？ | 双目标收件箱路由与 step 边界认领 |
 
 ## 运行测试与演示
 

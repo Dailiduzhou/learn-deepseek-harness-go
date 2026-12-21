@@ -34,11 +34,13 @@ var (
 type Agent struct {
 	session *Session
 	tools   *ToolScope
+	inbox   *Inbox
 
-	mu      sync.Mutex
-	model   Model
-	status  AgentStatus
-	aborted atomic.Bool
+	mu       sync.Mutex
+	model    Model
+	status   AgentStatus
+	stepWake bool
+	aborted  atomic.Bool
 }
 
 type AgentOption func(*Agent)
@@ -48,7 +50,7 @@ func WithTools(scope *ToolScope) AgentOption {
 }
 
 func NewAgent(session *Session, model Model, opts ...AgentOption) *Agent {
-	a := &Agent{session: session, model: model, status: AgentStatusIdle}
+	a := &Agent{session: session, model: model, inbox: NewInbox(), status: AgentStatusIdle}
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -57,8 +59,16 @@ func NewAgent(session *Session, model Model, opts ...AgentOption) *Agent {
 
 func (a *Agent) Session() *Session { return a.session }
 
+func (a *Agent) Inbox() *Inbox { return a.inbox }
+
 // Cancel asks the current turn to stop after any dispatched batch finishes.
-func (a *Agent) Cancel() { a.aborted.Store(true) }
+func (a *Agent) Cancel() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.inbox.Clear()
+	a.stepWake = false
+	a.aborted.Store(true)
+}
 
 func (a *Agent) Status() AgentStatus {
 	a.mu.Lock()
@@ -73,35 +83,84 @@ func (a *Agent) SetModel(model Model) {
 	a.model = model
 }
 
-// Send claims the turn before writing anything. Listeners and the model may
-// call back into the agent, so neither runs under the agent lock.
 func (a *Agent) Send(ctx context.Context, text string) error {
+	return a.SendTo(ctx, text, InboxTargetNextTurn, true)
+}
+
+func (a *Agent) Followup(ctx context.Context, text string) error {
+	return a.SendTo(ctx, text, InboxTargetNextTurn, true)
+}
+
+func (a *Agent) Steer(ctx context.Context, text string) error {
+	return a.SendTo(ctx, text, InboxTargetNextStep, true)
+}
+
+func (a *Agent) Inject(text string) error {
+	return a.SendTo(context.Background(), text, InboxTargetNextStep, false)
+}
+
+// SendTo queues input. Only the caller waking an idle agent runs the loop.
+func (a *Agent) SendTo(ctx context.Context, text string, target InboxTarget, wakeup bool) error {
 	a.mu.Lock()
-	if a.status == AgentStatusRunning {
+	// A canceled batch is still unwinding. Don't let it restart the agent.
+	if a.status == AgentStatusRunning && a.aborted.Load() && target == InboxTargetNextTurn && wakeup {
 		a.mu.Unlock()
 		return ErrAgentBusy
+	}
+	if err := a.inbox.Insert(target, map[string]any{"content": text}); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	if wakeup && target == InboxTargetNextStep {
+		a.stepWake = true
+	}
+	if !wakeup || a.status == AgentStatusRunning {
+		a.mu.Unlock()
+		return nil
 	}
 	a.status = AgentStatusRunning
 	a.aborted.Store(false)
 	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		a.status = AgentStatusIdle
-		a.mu.Unlock()
-	}()
+	return a.drain(ctx)
+}
 
-	if _, err := a.session.Append(EventUserMessage, map[string]any{"content": text}); err != nil {
-		return err
+func (a *Agent) drain(ctx context.Context) (err error) {
+	defer func() {
+		if err != nil {
+			a.mu.Lock()
+			a.status = AgentStatusIdle
+			a.mu.Unlock()
+		}
+	}()
+	for {
+		if err := a.turn(ctx); err != nil {
+			return err
+		}
+		// Steer can arrive during turn/end, after the last step recheck.
+		// Inject alone must stay parked. Decide and go idle under SendTo's lock.
+		a.mu.Lock()
+		if !a.inbox.Has(InboxTargetNextTurn) && !a.stepWake {
+			a.status = AgentStatusIdle
+			a.mu.Unlock()
+			return nil
+		}
+		a.aborted.Store(false)
+		a.mu.Unlock()
 	}
+}
+
+func (a *Agent) turn(ctx context.Context) error {
 	if _, err := a.session.Append(EventTurnStart, nil); err != nil {
 		return err
 	}
+	target := InboxTargetNextTurn
 	for {
-		reason, err := a.step(ctx)
+		reason, err := a.step(ctx, target)
 		if err != nil {
 			return err
 		}
-		if reason != "" {
+		target = InboxTargetNextStep
+		if reason == "aborted" || (reason != "" && !a.inbox.Has(InboxTargetNextStep)) {
 			break
 		}
 	}
@@ -109,9 +168,18 @@ func (a *Agent) Send(ctx context.Context, text string) error {
 	return err
 }
 
-func (a *Agent) step(ctx context.Context) (string, error) {
+func (a *Agent) step(ctx context.Context, target InboxTarget) (string, error) {
 	if _, err := a.session.Append(EventStepStart, nil); err != nil {
 		return "", err
+	}
+	a.mu.Lock()
+	messages := a.inbox.Claim(target)
+	a.stepWake = false
+	a.mu.Unlock()
+	for _, msg := range messages {
+		if _, err := a.session.Append(EventUserMessage, msg); err != nil {
+			return "", err
+		}
 	}
 	history := a.session.DeriveToolMessages()
 	req := ModelRequest{Messages: textMessages(history), History: history}

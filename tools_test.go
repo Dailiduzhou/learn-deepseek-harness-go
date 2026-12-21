@@ -306,7 +306,7 @@ func TestToolsTurnLoop(t *testing.T) {
 		kinds = append(kinds, e.Type)
 	}
 	wantKinds := []string{
-		"user/message", "turn/start", "step/start", "request/header",
+		"turn/start", "step/start", "user/message", "request/header",
 		"assistant/chunk", "assistant/chunk", "assistant/chunk", "assistant/message",
 		"tool/call", "tool/result", "step/end", "step/start", "request/header",
 		"assistant/chunk", "assistant/chunk", "assistant/chunk", "assistant/message",
@@ -323,7 +323,7 @@ func TestToolsTurnLoop(t *testing.T) {
 	checkOfferedTools(t, s, []any{"lookup"}, []any{"lookup"})
 	call := map[string]any{"id": "c1", "name": "lookup", "args": map[string]any{"key": "wifi"}}
 	if !reflect.DeepEqual(log[7].Payload["tool_calls"], []any{call}) || !reflect.DeepEqual(log[8].Payload, call) ||
-		log[8].SurfaceOp != nil || !slices.Equal(s.Surface(), []int{0, 7, 9, 16}) {
+		log[8].SurfaceOp != nil || !slices.Equal(s.Surface(), []int{2, 7, 9, 16}) {
 		t.Fatalf("call rows = %+v, surface = %v", log[7:10], s.Surface())
 	}
 	if _, ok := log[16].Payload["tool_calls"]; ok {
