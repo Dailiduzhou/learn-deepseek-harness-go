@@ -1,0 +1,18 @@
+# learn-deepseek-harness-go
+
+基于 [learn-deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) 教学脉络的 **Go 语言完整重写版**。
+
+全仓库采用单包（`package harness`）与零第三方依赖的 Go 标准库实现，按章节分成 14 个线性演进的 Git 分支（`00-setup` → `13-composition`）。切到任意分支均可直接运行 `go test -race ./...`，用 `git diff <上一章>..<本章>` 即可聚焦查看该章新增的核心机制。
+
+## 章节索引
+
+| 分支 | 主题 | 核心问题 | 核心机制 |
+| :--- | :--- | :--- | :--- |
+| `00-setup` | [Setup](docs/00-setup.md) | 为什么核心只使用统一 `Message` 并通过可替换的 Model seam 调用模型？ | `Message`、`Model` (`iter.Seq2`)、`ScriptedModel` |
+
+## 运行测试
+
+```bash
+go vet ./...
+go test -race -v ./...
+```

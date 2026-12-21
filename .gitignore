@@ -1,0 +1,12 @@
+# Binaries and build outputs
+*.exe
+*.test
+*.out
+/bin/
+/dist/
+
+# Environment files
+.env
+
+# OS / Editor
+.DS_Store
