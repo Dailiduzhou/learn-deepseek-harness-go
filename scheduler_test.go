@@ -277,3 +277,28 @@ func TestSchedulerScopedSafety(t *testing.T) {
 		t.Fatal("restricted tool should be exclusive only in a")
 	}
 }
+
+func TestSchedulerPinsPreparedDefinition(t *testing.T) {
+	r := NewToolRegistry()
+	scope := r.Scope("a")
+	safe := constantTool("read", "prepared")
+	safe.IsConcurrencySafe = true
+	undo := registerTool(t, r, safe)
+	calls := []ToolCall{{ID: "c1", Name: "read"}, {ID: "c2", Name: "read"}}
+	s := NewSession("replacement", nil)
+	// The cancellation check runs between preparation and dispatch.
+	batches := 0
+	beforeBatch := func() bool {
+		batches++
+		undo()
+		registerTool(t, r, constantTool("read", "exclusive"))
+		return false
+	}
+	if err := executeToolCalls(t.Context(), s, scope, calls, beforeBatch); err != nil {
+		t.Fatal(err)
+	}
+	checkToolResults(t, s, ToolResult{"c1", "read", false, "prepared"}, ToolResult{"c2", "read", false, "prepared"})
+	if got := scope.Execute(t.Context(), calls[0]); batches != 1 || got.Content != "exclusive" {
+		t.Fatalf("batches = %d, next call = %+v", batches, got)
+	}
+}

@@ -164,9 +164,10 @@ func (a *Agent) SendTo(ctx context.Context, text string, target InboxTarget, wak
 	return a.drain(ctx)
 }
 
-func (a *Agent) drain(ctx context.Context) (err error) {
+func (a *Agent) drain(ctx context.Context) error {
+	completed := false
 	defer func() {
-		if err != nil {
+		if !completed {
 			a.mu.Lock()
 			a.status = AgentStatusIdle
 			a.mu.Unlock()
@@ -187,6 +188,7 @@ func (a *Agent) drain(ctx context.Context) (err error) {
 		}
 		if !a.inbox.Has(InboxTargetNextTurn) && !a.stepWake {
 			a.status = AgentStatusIdle
+			completed = true
 			a.mu.Unlock()
 			return nil
 		}
@@ -326,12 +328,12 @@ func NewAgentRegistry() *AgentRegistry {
 }
 
 func (r *AgentRegistry) Create(id string, session *Session, model Model, opts ...AgentOption) (*Agent, error) {
+	agent := NewAgent(session, model, opts...)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.agents[id]; exists {
 		return nil, ErrAgentExists
 	}
-	agent := NewAgent(session, model, opts...)
 	r.agents[id] = agent
 	return agent, nil
 }

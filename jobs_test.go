@@ -490,3 +490,131 @@ func TestJobsLateProviders(t *testing.T) {
 		}
 	})
 }
+
+func TestJobToolsRejectEmptyOwner(t *testing.T) {
+	ctx := NewContext()
+	mountCapability(t, ctx, "tools", ToolsPlugin)
+	if _, err := ctx.Plugin("job tools", JobToolsPlugin(JobOwner{})); err == nil {
+		t.Error("accepted empty owner")
+	}
+	if got := MustUse(ctx, ToolsKey).Schemas(""); len(got) != 0 {
+		t.Fatalf("global tools = %v", got)
+	}
+}
+
+func TestJobsUnmountCancelsRunningWithoutWakeup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := NewContext()
+		fiber := mountCapability(t, ctx, "jobs", JobsPlugin)
+		r := MustUse(ctx, JobsKey)
+		owner := JobOwner{"a", NewAgent(NewSession("s", nil), NewScriptedModel("noted").Stream)}
+		canceled := 0
+		for _, label := range []string{"finished", "first", "second"} {
+			_, err := r.Start("test", label, owner, func() (JobRun, error) {
+				if label == "finished" {
+					return JobRun{
+						Cancel: func() { t.Error("canceled a completed job") },
+						Done:   func() (JobStatus, string) { return JobStatusCompleted, "" },
+					}, nil
+				}
+				stop := make(chan struct{})
+				return JobRun{
+					Cancel: func() {
+						r.ListFor(owner.ID) // Cancellation may reenter the registry.
+						canceled++
+						close(stop)
+					},
+					Done: func() (JobStatus, string) {
+						<-stop
+						return JobStatusCompleted, "late"
+					},
+				}, nil
+			}, JobDeliveryWakeup)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		before := owner.Agent.Session().Len()
+		fiber.Dispose()
+		if canceled != 2 {
+			t.Errorf("unmount canceled %d jobs, want 2", canceled)
+		}
+		r.Close()
+		synctest.Wait()
+		rows := r.ListFor(owner.ID)
+		if len(rows) != 3 || rows[0].Status != JobStatusCompleted || rows[1].Status != JobStatusKilled || rows[2].Status != JobStatusKilled {
+			t.Fatalf("jobs after unmount = %+v", rows)
+		}
+		if owner.Agent.Session().Len() != before {
+			t.Fatal("unmount woke the owner")
+		}
+	})
+}
+
+func TestJobsCloseDuringStart(t *testing.T) {
+	r := NewJobRegistry()
+	canceled := false
+	start := func() (JobRun, error) {
+		r.Close()
+		return JobRun{Cancel: func() { canceled = true }}, nil
+	}
+	owner := JobOwner{ID: "a"}
+	id, err := r.Start("test", "in flight", owner, start, JobDeliveryQuiet)
+	if err == nil || id != "" || !canceled || len(r.ListFor(owner.ID)) != 0 {
+		t.Fatalf("start during close: id = %q, err = %v, canceled = %t", id, err, canceled)
+	}
+	canceled = false
+	if _, err := r.Start("test", "late", owner, start, JobDeliveryQuiet); err == nil || canceled {
+		t.Fatal("closed registry accepted or ran a new producer")
+	}
+}
+
+func TestJobsDonePanicSettlesFailed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewJobRegistry()
+		agent := NewAgent(NewSession("s", nil), NewScriptedModel("noted").Stream)
+		id, err := r.Start("test", "work", JobOwner{"a", agent}, func() (JobRun, error) {
+			return JobRun{Done: func() (JobStatus, string) { panic("broken watcher") }}, nil
+		}, JobDeliveryWakeup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := r.jobs[id].outcome; got == nil || *got != (JobOutcome{JobStatusFailed, "panic: broken watcher"}) {
+			t.Fatalf("panic outcome = %+v", got)
+		}
+		checkInboxTurns(t, agent.Session(), inboxTurn{[]string{"job job-1 (work) finished: failed"}, []any{"completed"}})
+	})
+}
+
+func TestJobsNotifyPanicPreservesOutcome(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewJobRegistry()
+		s := NewSession("s", func(*Session, SessionEvent) { panic("subscriber failed") })
+		owner := JobOwner{"a", NewAgent(s, nil)}
+		done := make(chan struct{})
+		id, err := r.Start("test", "work", owner, func() (JobRun, error) {
+			return JobRun{
+				Cancel: func() {},
+				Done: func() (JobStatus, string) {
+					<-done
+					return JobStatusCompleted, "late"
+				},
+			}, nil
+		}, JobDeliveryWakeup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Deliver from Kill so the watcher's recovery cannot mask a notify panic.
+		status, err := r.Kill(id, owner.ID)
+		close(done)
+		synctest.Wait()
+		if err != nil || status != JobStatusKilled || r.ListFor(owner.ID)[0].Status != JobStatusKilled {
+			t.Fatalf("kill after notify panic = %q, %v", status, err)
+		}
+		if s.Len() != 1 || owner.Agent.Status() != AgentStatusIdle {
+			t.Fatal("expected one failed wakeup and an idle agent")
+		}
+	})
+}

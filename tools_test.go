@@ -537,3 +537,21 @@ func TestToolsNoScope(t *testing.T) {
 		}
 	}
 }
+
+func TestToolsPostReplacementPreservesCallID(t *testing.T) {
+	r := NewToolRegistry()
+	registerTool(t, r, constantTool("read", "secret"))
+	r.Post(func(context.Context, ToolCall, ToolResult) *ToolResult {
+		return &ToolResult{CallID: "wrong", Content: "redacted"}
+	})
+	r.Post(func(_ context.Context, call ToolCall, result ToolResult) *ToolResult {
+		if result.CallID != call.ID {
+			t.Errorf("next hook received call ID %q", result.CallID)
+		}
+		return &ToolResult{Content: result.Content}
+	})
+	got := r.Execute(t.Context(), ToolCall{ID: "c1", Name: "read"}, "")
+	if got.CallID != "c1" || got.Content != "redacted" {
+		t.Fatalf("replacement result = %+v", got)
+	}
+}

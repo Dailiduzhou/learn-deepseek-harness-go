@@ -222,10 +222,19 @@ func (s *Session) surfaceAfter(eventType string, seq int, op *SurfaceOp) ([]int,
 // The first writer delivers all pending rows in order. Concurrent or reentrant
 // appends can return while their notifications await the current callback.
 func (s *Session) notifyFrom(seq int) {
+	completed := false
+	defer func() {
+		if !completed {
+			s.mu.Lock()
+			s.notifying = false
+			s.mu.Unlock()
+		}
+	}()
 	for {
 		s.mu.Lock()
 		if seq == len(s.log) {
 			s.notifying = false
+			completed = true
 			s.mu.Unlock()
 			return
 		}

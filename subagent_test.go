@@ -373,3 +373,14 @@ func TestSubagentInProcessServices(t *testing.T) {
 		t.Fatalf("run without system prompt: %q, %q, %q", status, detail, run.ReadOutput())
 	}
 }
+
+func TestSubagentToolsRejectEmptyOwner(t *testing.T) {
+	ctx := NewContext()
+	mountCapability(t, ctx, "tools", ToolsPlugin)
+	if _, err := ctx.Plugin("subagent tools", SubagentToolsPlugin(JobOwner{})); err == nil {
+		t.Error("accepted empty owner")
+	}
+	if got := MustUse(ctx, ToolsKey).Schemas(""); len(got) != 0 {
+		t.Fatalf("global tools = %v", got)
+	}
+}

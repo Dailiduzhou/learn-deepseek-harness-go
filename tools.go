@@ -165,11 +165,19 @@ func (r *ToolRegistry) lookup(scope, name string) *ToolDefinition {
 	return r.layers[""].tools[name]
 }
 
-// IsSafe treats unknown and restricted tools as exclusive.
-func (r *ToolRegistry) IsSafe(call ToolCall, scope string) bool {
+// Registered definitions are immutable. Removal only changes future lookups.
+func (r *ToolRegistry) resolve(call ToolCall, scope string) *ToolDefinition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	tool := r.lookup(scope, call.Name)
+	return r.lookup(scope, call.Name)
+}
+
+// IsSafe treats unknown and restricted tools as exclusive.
+func (r *ToolRegistry) IsSafe(call ToolCall, scope string) bool {
+	return r.resolve(call, scope).safe()
+}
+
+func (tool *ToolDefinition) safe() bool {
 	return tool != nil && tool.IsConcurrencySafe
 }
 
@@ -202,17 +210,31 @@ func unknownTool(call ToolCall) ToolResult {
 	return toolFailure(call, fmt.Sprintf("unknown tool %q", call.Name))
 }
 
+type toolHooks struct {
+	pre    []*PreHook
+	asker  Asker
+	guards []*Guard
+	post   []*PostHook
+}
+
+func (r *ToolRegistry) hooksLocked() toolHooks {
+	return toolHooks{slices.Clone(r.pre), r.asker, slices.Clone(r.guards), slices.Clone(r.post)}
+}
+
 // Execute takes one snapshot so callbacks can safely change future calls.
 func (r *ToolRegistry) Execute(ctx context.Context, call ToolCall, scope string) ToolResult {
 	r.mu.RLock()
 	tool := r.lookup(scope, call.Name)
-	pre, asker := slices.Clone(r.pre), r.asker
-	guards, post := slices.Clone(r.guards), slices.Clone(r.post)
+	hooks := r.hooksLocked()
 	r.mu.RUnlock()
+	return hooks.execute(ctx, call, tool)
+}
 
-	result := runTool(ctx, call, tool, pre, asker, guards)
-	for _, hook := range post {
+func (h toolHooks) execute(ctx context.Context, call ToolCall, tool *ToolDefinition) ToolResult {
+	result := h.runTool(ctx, call, tool)
+	for _, hook := range h.post {
 		result = reviewTool(ctx, call, result, *hook)
+		result.CallID = call.ID
 	}
 	return result
 }
@@ -223,13 +245,13 @@ func recoverToolPanic(call ToolCall, result *ToolResult) {
 	}
 }
 
-func runTool(ctx context.Context, call ToolCall, tool *ToolDefinition, pre []*PreHook, asker Asker, guards []*Guard) (result ToolResult) {
+func (h toolHooks) runTool(ctx context.Context, call ToolCall, tool *ToolDefinition) (result ToolResult) {
 	defer recoverToolPanic(call, &result)
 	if tool == nil {
 		return unknownTool(call)
 	}
 	decision := DecisionAllow
-	for _, hook := range pre {
+	for _, hook := range h.pre {
 		vote := (*hook)(ctx, call)
 		if vote == DecisionDeny || (vote == DecisionAsk && decision == DecisionAllow) {
 			decision = vote
@@ -238,10 +260,10 @@ func runTool(ctx context.Context, call ToolCall, tool *ToolDefinition, pre []*Pr
 	if decision == DecisionDeny {
 		return toolFailure(call, "denied before execution")
 	}
-	if decision == DecisionAsk && (asker == nil || !asker(ctx, call)) {
+	if decision == DecisionAsk && (h.asker == nil || !h.asker(ctx, call)) {
 		return toolFailure(call, "approval was asked and not given")
 	}
-	for _, check := range guards {
+	for _, check := range h.guards {
 		if reason := (*check)(ctx, call); reason != "" {
 			return toolFailure(call, "denied: "+reason)
 		}
@@ -303,6 +325,18 @@ func (s *ToolScope) Schemas() []ToolSchema {
 
 func (s *ToolScope) IsSafe(call ToolCall) bool {
 	return s.registry.IsSafe(call, s.id)
+}
+
+func (s *ToolScope) resolve(call ToolCall) *ToolDefinition {
+	return s.registry.resolve(call, s.id)
+}
+
+// Scheduled calls pin the definition during preparation but take hooks at dispatch.
+func (s *ToolScope) executeResolved(ctx context.Context, call ToolCall, tool *ToolDefinition) ToolResult {
+	s.registry.mu.RLock()
+	hooks := s.registry.hooksLocked()
+	s.registry.mu.RUnlock()
+	return hooks.execute(ctx, call, tool)
 }
 
 func (s *ToolScope) Execute(ctx context.Context, call ToolCall) ToolResult {

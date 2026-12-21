@@ -255,3 +255,19 @@ func TestSystemPromptConcurrentRegistration(t *testing.T) {
 		t.Fatalf("after concurrent removal = %+v, %v", got, err)
 	}
 }
+
+func TestSystemPromptUnicodeVariables(t *testing.T) {
+	p := NewSystemPrompt()
+	p.Section("greeting", "你好，{{用户名}}！编号 {{编号_２}}", 0)
+	for _, v := range []struct{ name, value string }{{"用户名", "小明"}, {"编号_２", "42"}} {
+		if _, err := p.Assemble(AssembleContext{}); !errors.Is(err, ErrPromptVariableUnset) {
+			t.Fatalf("missing %q: %v", v.name, err)
+		}
+		if _, err := p.Variable(v.name, v.value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := p.Assemble(AssembleContext{}); err != nil || got.System != "你好，小明！编号 42" {
+		t.Fatalf("assembly = %+v, %v", got, err)
+	}
+}

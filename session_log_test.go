@@ -218,3 +218,25 @@ func TestSessionLogConcurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionLogSubscriberPanicAllowsLaterNotifications(t *testing.T) {
+	var seen []int
+	s := NewSession("panic", func(_ *Session, e SessionEvent) {
+		seen = append(seen, e.Seq)
+		if e.Seq == 0 {
+			panic("subscriber failed")
+		}
+	})
+	func() {
+		defer func() {
+			if got := recover(); got != "subscriber failed" {
+				t.Fatalf("subscriber panic = %v", got)
+			}
+		}()
+		appendSessionEvent(t, s, "first", nil)
+	}()
+	appendSessionEvent(t, s, "next", nil)
+	if !slices.Equal(seen, []int{0, 1}) {
+		t.Fatalf("notifications after recovery = %v", seen)
+	}
+}

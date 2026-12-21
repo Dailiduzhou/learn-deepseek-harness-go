@@ -148,6 +148,9 @@ func InProcessSubagentProvider(ctx *Context, modelFactory func() Model) Subagent
 
 func SubagentToolsPlugin(owner JobOwner) func(*Context) error {
 	return func(ctx *Context) error {
+		if owner.ID == "" {
+			return errors.New("subagent tool requires a non-empty owner ID")
+		}
 		tools, ok := Use(ctx, ToolsKey)
 		if !ok || tools == nil {
 			return errors.New("subagent tool requires the tools service")

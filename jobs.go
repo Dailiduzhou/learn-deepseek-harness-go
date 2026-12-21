@@ -27,6 +27,7 @@ const (
 var (
 	ErrUnknownJobDelivery = errors.New("unknown job delivery")
 	ErrJobNotOwned        = errors.New("job not owned by this session")
+	errJobRegistryClosed  = errors.New("job registry closed")
 	JobsKey               = NewServiceKey[*JobRegistry]("jobs")
 )
 
@@ -77,10 +78,11 @@ func (j *jobRecord) status() JobStatus {
 }
 
 type JobRegistry struct {
-	mu    sync.Mutex
-	jobs  map[string]*jobRecord
-	order []string
-	count int
+	mu     sync.Mutex
+	jobs   map[string]*jobRecord
+	order  []string
+	count  int
+	closed bool
 }
 
 func NewJobRegistry() *JobRegistry {
@@ -92,12 +94,26 @@ func (r *JobRegistry) Start(kind, label string, owner JobOwner, run func() (JobR
 	if delivery != JobDeliveryQuiet && delivery != JobDeliveryWakeup {
 		return "", fmt.Errorf("%w: %q", ErrUnknownJobDelivery, delivery)
 	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return "", errJobRegistryClosed
+	}
 	started, err := run()
 	if err != nil {
 		return "", err
 	}
 
 	r.mu.Lock()
+	// The plugin may have been disposed while the producer was starting.
+	if r.closed {
+		r.mu.Unlock()
+		if started.Cancel != nil {
+			started.Cancel()
+		}
+		return "", errJobRegistryClosed
+	}
 	r.count++
 	id := fmt.Sprintf("job-%d", r.count)
 	job := &jobRecord{id: id, kind: kind, label: label, owner: owner, run: started, delivery: delivery}
@@ -106,10 +122,36 @@ func (r *JobRegistry) Start(kind, label string, owner JobOwner, run func() (JobR
 	r.mu.Unlock()
 
 	go func() {
+		defer func() {
+			if v := recover(); v != nil {
+				r.settle(job, JobStatusFailed, fmt.Sprintf("panic: %v", v))
+			}
+		}()
 		status, detail := started.Done()
 		r.settle(job, status, detail)
 	}()
 	return id, nil
+}
+
+// Close stops accepting work and settles running jobs without waking their owners.
+func (r *JobRegistry) Close() {
+	r.mu.Lock()
+	r.closed = true
+	var cancels []func()
+	for _, job := range r.jobs {
+		if job.outcome == nil {
+			job.outcome = &JobOutcome{Status: JobStatusKilled}
+			if job.run.Cancel != nil {
+				cancels = append(cancels, job.run.Cancel)
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	// Cancellation may call back into the registry or unblock Done immediately.
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 // fenced requires r.mu. Missing and foreign jobs have the same denial.
@@ -175,12 +217,18 @@ func (r *JobRegistry) notify(job *jobRecord) {
 	if job.delivery != JobDeliveryWakeup || job.owner.Agent == nil {
 		return
 	}
+	// A panic in the owner's turn cannot change the already settled outcome.
+	defer func() { _ = recover() }()
 	notice := fmt.Sprintf("job %s (%s) finished: %s", job.id, job.label, job.outcome.Status)
 	_ = job.owner.Agent.Notify(context.Background(), notice)
 }
 
 func JobsPlugin(ctx *Context) error {
-	_, err := Provide(ctx, JobsKey, NewJobRegistry())
+	registry := NewJobRegistry()
+	if _, err := ctx.Effect(registry.Close, "jobs cleanup"); err != nil {
+		return err
+	}
+	_, err := Provide(ctx, JobsKey, registry)
 	return err
 }
 
@@ -233,6 +281,9 @@ func startShellJob(shell ShellExecutor, argv []string) JobRun {
 // JobToolsPlugin binds the caller identity at mount time and providers at dispatch.
 func JobToolsPlugin(owner JobOwner) func(*Context) error {
 	return func(ctx *Context) error {
+		if owner.ID == "" {
+			return errors.New("job tools require a non-empty owner ID")
+		}
 		tools, ok := Use(ctx, ToolsKey)
 		if !ok {
 			return errors.New("job tools require the tools service")

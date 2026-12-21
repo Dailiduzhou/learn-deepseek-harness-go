@@ -11,7 +11,7 @@ const AbortedBeforeDispatch = "aborted before dispatch"
 type planEntry struct {
 	index int
 	call  ToolCall
-	safe  bool
+	tool  *ToolDefinition
 }
 
 // Each exclusive call separates two runs of safe calls and runs by itself.
@@ -19,8 +19,8 @@ func buildBatches(plan []planEntry) [][]planEntry {
 	var batches [][]planEntry
 	for len(plan) > 0 {
 		n := 1
-		if plan[0].safe {
-			for n < len(plan) && plan[n].safe {
+		if plan[0].tool.safe() {
+			for n < len(plan) && plan[n].tool.safe() {
 				n++
 			}
 		}
@@ -34,7 +34,10 @@ func executeToolCalls(ctx context.Context, session *Session, tools *ToolScope, c
 	// Prepare the entire log of calls before any tool can run.
 	plan := make([]planEntry, len(calls))
 	for i, call := range calls {
-		plan[i] = planEntry{index: i, call: call, safe: tools != nil && tools.IsSafe(call)}
+		plan[i] = planEntry{index: i, call: call}
+		if tools != nil {
+			plan[i].tool = tools.resolve(call)
+		}
 		payload := map[string]any{"id": call.ID, "name": call.Name, "args": call.Args}
 		if _, err := session.Append(EventToolCall, payload); err != nil {
 			return err
@@ -55,7 +58,7 @@ func executeToolCalls(ctx context.Context, session *Session, tools *ToolScope, c
 				if tools == nil {
 					outcomes[entry.index] = unknownTool(entry.call)
 				} else {
-					outcomes[entry.index] = tools.Execute(ctx, entry.call)
+					outcomes[entry.index] = tools.executeResolved(ctx, entry.call, entry.tool)
 				}
 			})
 		}

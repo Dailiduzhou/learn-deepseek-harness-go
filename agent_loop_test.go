@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 )
 
 func sendTurn(t *testing.T, agent *Agent, text string) {
@@ -261,5 +262,49 @@ func TestAgentLoopConcurrentSendAndSetModel(t *testing.T) {
 	want = append(want, Message{RoleUser, "next"}, Message{RoleAssistant, "second"})
 	if got := s.DeriveMessages(); !slices.Equal(got, want) {
 		t.Fatalf("messages = %v, want %v", got, want)
+	}
+}
+
+func TestAgentRegistryOptionCanGet(t *testing.T) {
+	r := NewAgentRegistry()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Create("a", NewSession("s", nil), nil, func(*Agent) {
+			if _, ok := r.Get("a"); ok {
+				t.Error("published agent before applying options")
+			}
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Get blocked inside an agent option")
+	}
+}
+
+func TestAgentLoopPanicRestoresIdle(t *testing.T) {
+	s := NewSession("panic", nil)
+	a := NewAgent(s, func(context.Context, ModelRequest) iter.Seq2[StreamEvent, error] {
+		panic("model failed")
+	})
+	func() {
+		defer func() {
+			if got := recover(); got != "model failed" {
+				t.Fatalf("model panic = %v", got)
+			}
+		}()
+		_ = a.Send(t.Context(), "first")
+	}()
+	if got := a.Status(); got != AgentStatusIdle {
+		t.Fatalf("status after panic = %q", got)
+	}
+	a.SetModel(NewScriptedModel("recovered").Stream)
+	sendTurn(t, a, "retry")
+	if last, ok := s.Event(s.Len() - 1); !ok || last.Type != EventTurnEnd {
+		t.Fatalf("retry did not finish: %+v", last)
 	}
 }

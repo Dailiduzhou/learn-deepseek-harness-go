@@ -271,3 +271,27 @@ func TestCompositionUnknownPluginAndReversibleFibers(t *testing.T) {
 		t.Fatal("owner survived disposal")
 	}
 }
+
+func TestCompositionRejectsDuplicateIDsBeforeBuilding(t *testing.T) {
+	plugins := map[string]PluginFactory{
+		"test": {Build: func(map[string]any) (func(*Context) error, error) {
+			t.Fatal("built a plugin before validating entry IDs")
+			return nil, nil
+		}},
+	}
+	rows := []EntryRow{{ID: "dup", Name: "test"}, {ID: "dup", Name: "test"}}
+	fibers, err := MountEntries(NewContext(), rows, plugins)
+	if fibers != nil || !errors.Is(err, ErrDuplicateEntryID) || !strings.Contains(err.Error(), `"dup"`) {
+		t.Fatalf("duplicate IDs returned %v, %v", fibers, err)
+	}
+}
+
+func TestCompositionRejectsEmptyAgentConfig(t *testing.T) {
+	for _, key := range []string{"agent", "session", "model"} {
+		cfg := map[string]any{"agent": "a", "session": "s", "model": "m"}
+		cfg[key] = ""
+		if _, err := buildPrimaryAgent(cfg); err == nil {
+			t.Errorf("accepted empty %s", key)
+		}
+	}
+}

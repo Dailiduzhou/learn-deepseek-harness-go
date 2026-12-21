@@ -20,7 +20,7 @@ var (
 	ErrPromptVariableExists = errors.New("prompt variable already set")
 	ErrPromptVariableUnset  = errors.New("prompt variable is unknown or unset")
 	SystemPromptKey         = NewServiceKey[*SystemPrompt]("system_prompt")
-	promptVariable          = regexp.MustCompile(`\{\{(\w+)\}\}`)
+	promptVariable          = regexp.MustCompile(`\{\{([\p{L}\p{N}_]+)\}\}`)
 )
 
 type AssembleContext struct {

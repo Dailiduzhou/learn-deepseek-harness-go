@@ -10,6 +10,7 @@ import (
 
 var (
 	ErrUnknownPatchID     = errors.New("patch for unknown id names no plugin")
+	ErrDuplicateEntryID   = errors.New("duplicate entry ID")
 	ErrUnknownPlugin      = errors.New("unknown plugin")
 	ErrRowsNeverActivated = errors.New("rows never activated")
 
@@ -83,6 +84,13 @@ type PluginFactory struct {
 // MountEntries checks availability at the start of each round. On failure it
 // disposes the fibers mounted by this call in reverse activation order.
 func MountEntries(ctx *Context, entries []EntryRow, plugins map[string]PluginFactory) (map[string]*Fiber, error) {
+	fibers := make(map[string]*Fiber, len(entries))
+	for _, row := range entries {
+		if _, exists := fibers[row.ID]; exists {
+			return nil, fmt.Errorf("%w: %q", ErrDuplicateEntryID, row.ID)
+		}
+		fibers[row.ID] = nil
+	}
 	if plugins == nil {
 		plugins = DefaultPlugins()
 	}
@@ -93,7 +101,6 @@ func MountEntries(ctx *Context, entries []EntryRow, plugins map[string]PluginFac
 	}
 
 	pending := slices.Clone(entries)
-	fibers := make(map[string]*Fiber, len(entries))
 	var mounted []*Fiber
 	defer func() {
 		for _, fiber := range slices.Backward(mounted) {
@@ -243,11 +250,11 @@ func buildScriptedLLM(config map[string]any) (func(*Context) error, error) {
 }
 
 func buildPrimaryAgent(config map[string]any) (func(*Context) error, error) {
-	agentID, agentOK := config["agent"].(string)
-	sessionID, sessionOK := config["session"].(string)
-	modelName, modelOK := config["model"].(string)
-	if !agentOK || !sessionOK || !modelOK {
-		return nil, errors.New("agent: agent, session and model must be strings")
+	agentID, _ := config["agent"].(string)
+	sessionID, _ := config["session"].(string)
+	modelName, _ := config["model"].(string)
+	if agentID == "" || sessionID == "" || modelName == "" {
+		return nil, errors.New("agent: agent, session and model must be non-empty strings")
 	}
 	return func(ctx *Context) error {
 		session, err := MustUse(ctx, SessionsKey).Create(sessionID)
