@@ -43,6 +43,7 @@ type ToolMessage struct {
 
 // ModelRequest holds the conversation supplied to a model.
 type ModelRequest struct {
+	System   string
 	Messages []Message
 	History  []ToolMessage // Same surface, with tool calls and result IDs.
 	Tools    []ToolSchema

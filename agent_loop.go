@@ -34,6 +34,7 @@ var (
 type Agent struct {
 	session *Session
 	tools   *ToolScope
+	prompt  *SystemPrompt
 	inbox   *Inbox
 
 	mu       sync.Mutex
@@ -47,6 +48,10 @@ type AgentOption func(*Agent)
 
 func WithTools(scope *ToolScope) AgentOption {
 	return func(a *Agent) { a.tools = scope }
+}
+
+func WithSystemPrompt(prompt *SystemPrompt) AgentOption {
+	return func(a *Agent) { a.prompt = prompt }
 }
 
 func NewAgent(session *Session, model Model, opts ...AgentOption) *Agent {
@@ -181,11 +186,32 @@ func (a *Agent) step(ctx context.Context, target InboxTarget) (string, error) {
 			return "", err
 		}
 	}
-	history := a.session.DeriveToolMessages()
-	req := ModelRequest{Messages: textMessages(history), History: history}
-	header := map[string]any{"messages": len(req.Messages)}
-	if a.tools != nil {
+	var req ModelRequest
+	header := make(map[string]any)
+	if a.prompt != nil {
+		assembly, err := a.prompt.Assemble(AssembleContext{Tools: a.tools})
+		if err != nil {
+			return "", err
+		}
+		if content := assembly.RuntimeContext; content != "" {
+			if latest, _ := LatestSnapshot(a.session); content != latest {
+				if _, err := a.session.Append(EventUserMessage, map[string]any{
+					"content": content, "kind": RuntimeContextKind,
+				}); err != nil {
+					return "", err
+				}
+			}
+		}
+		req.System, req.Tools = assembly.System, assembly.Tools
+		header["system"] = req.System
+	}
+	req.History = a.session.DeriveToolMessages()
+	req.Messages = textMessages(req.History)
+	header["messages"] = len(req.Messages)
+	if a.prompt == nil && a.tools != nil {
 		req.Tools = a.tools.Schemas()
+	}
+	if a.prompt != nil || a.tools != nil {
 		names := make([]string, len(req.Tools))
 		for i, schema := range req.Tools {
 			names[i] = schema.Name
