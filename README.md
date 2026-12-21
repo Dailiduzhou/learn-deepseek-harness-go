@@ -18,6 +18,7 @@
 | `07-inbox` | [Inbox](docs/07-inbox.md) | 为什么 inbox 需要 `next-turn` 与 `next-step` 两种目标，并只在 step 边界认领？ | 双目标收件箱路由与 step 边界认领 |
 | `08-system-prompt` | [System prompt](docs/08-system-prompt.md) | 为什么动态状态要以 user 消息重新发送，而不是写进 system prompt？ | 有序 provider 组装 + `runtime-context` 快照去重 |
 | `09-skills` | [Skills](docs/09-skills.md) | 为什么 skill 列表以 context 注入，完整内容却由工具按需加载？ | 分层 provider 注册表；目录快照注入，正文按需加载 |
+| `10-capability-seams` | [Capability seams](docs/10-capability-seams.md) | 一个能力在什么情况下才值得拆成 Definition、Provider 与 Consumer？ | `fs` / `shell` / `sandbox` / `llm` 能力边界分离 |
 
 ## 运行测试与演示
 
