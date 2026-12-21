@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 // Turn and step boundaries describe the log without changing the surface.
@@ -34,9 +35,10 @@ type Agent struct {
 	session *Session
 	tools   *ToolScope
 
-	mu     sync.Mutex
-	model  Model
-	status AgentStatus
+	mu      sync.Mutex
+	model   Model
+	status  AgentStatus
+	aborted atomic.Bool
 }
 
 type AgentOption func(*Agent)
@@ -54,6 +56,9 @@ func NewAgent(session *Session, model Model, opts ...AgentOption) *Agent {
 }
 
 func (a *Agent) Session() *Session { return a.session }
+
+// Cancel asks the current turn to stop after any dispatched batch finishes.
+func (a *Agent) Cancel() { a.aborted.Store(true) }
 
 func (a *Agent) Status() AgentStatus {
 	a.mu.Lock()
@@ -77,6 +82,7 @@ func (a *Agent) Send(ctx context.Context, text string) error {
 		return ErrAgentBusy
 	}
 	a.status = AgentStatusRunning
+	a.aborted.Store(false)
 	a.mu.Unlock()
 	defer func() {
 		a.mu.Lock()
@@ -157,20 +163,12 @@ func (a *Agent) step(ctx context.Context) (string, error) {
 		_, err := a.session.Append(EventStepEnd, map[string]any{"reason": "completed"})
 		return "completed", err
 	}
-	for _, call := range calls {
-		payload := map[string]any{"id": call.ID, "name": call.Name, "args": call.Args}
-		if _, err := a.session.Append(EventToolCall, payload); err != nil {
-			return "", err
-		}
-		var result ToolResult
-		if a.tools == nil {
-			result = unknownTool(call)
-		} else {
-			result = a.tools.Execute(ctx, call)
-		}
-		if _, err := a.session.Append(EventToolResult, result.Payload()); err != nil {
-			return "", err
-		}
+	if err := executeToolCalls(ctx, a.session, a.tools, calls, a.aborted.Load); err != nil {
+		return "", err
+	}
+	if a.aborted.Load() || ctx.Err() != nil {
+		_, err := a.session.Append(EventStepEnd, map[string]any{"reason": "aborted"})
+		return "aborted", err
 	}
 	_, err := a.session.Append(EventStepEnd, map[string]any{"reason": nil})
 	return "", err

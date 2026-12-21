@@ -28,6 +28,8 @@ type ToolDefinition struct {
 	Description string
 	Params      map[string]string
 	Execute     func(ctx context.Context, args map[string]any) (string, error)
+	// IsConcurrencySafe opts this tool into parallel execution with other safe tools.
+	IsConcurrencySafe bool
 }
 
 type ToolResult struct {
@@ -163,6 +165,14 @@ func (r *ToolRegistry) lookup(scope, name string) *ToolDefinition {
 	return r.layers[""].tools[name]
 }
 
+// IsSafe treats unknown and restricted tools as exclusive.
+func (r *ToolRegistry) IsSafe(call ToolCall, scope string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	tool := r.lookup(scope, call.Name)
+	return tool != nil && tool.IsConcurrencySafe
+}
+
 func (r *ToolRegistry) Schemas(scope string) []ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -289,6 +299,10 @@ func (s *ToolScope) Restrict(names []string) func() {
 
 func (s *ToolScope) Schemas() []ToolSchema {
 	return s.registry.Schemas(s.id)
+}
+
+func (s *ToolScope) IsSafe(call ToolCall) bool {
+	return s.registry.IsSafe(call, s.id)
 }
 
 func (s *ToolScope) Execute(ctx context.Context, call ToolCall) ToolResult {
